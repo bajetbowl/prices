@@ -1,0 +1,80 @@
+name: update
+
+# Every day: prices (PriceCatcher) and store catalogues -> site/data -> GitHub Pages.
+# This repository is public, so its standard runners cost nothing.
+on:
+  schedule:
+    - cron: '17 14 * * *'    # 22:17 in Malaysia, after PriceCatcher updates; not at :00, GitHub delays or drops runs then
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pages: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npx vitest run
+      - run: node pipeline/pricecatcher.ts
+      - id: pages
+        uses: actions/configure-pages@v6
+      # Every deploy replaces the whole site, so take the published catalogues along.
+      # 404 = not published yet. Any other error stops the job and the old site stays online.
+      - name: Keep the published catalogues
+        env:
+          PAGES_URL: ${{ steps.pages.outputs.base_url }}
+        run: |
+          code=$(curl -sSL --retry 3 --max-time 30 -o public/data/promos.json -w '%{http_code}' "$PAGES_URL/data/promos.json")
+          if [ "$code" = 404 ]; then rm -f public/data/promos.json; elif [ "$code" != 200 ]; then echo "HTTP $code"; exit 1; fi
+      - name: Update catalogues (Mondays and Fridays, or on a manual run)
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] || date -u +%u | grep -q "[15]"; then node pipeline/promos.ts; fi
+      # A half-empty update stops here: the old site stays online and GitHub sends an email.
+      - run: node pipeline/check.ts
+      - run: cp -r site/. public/
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: public
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5
+
+  # GitHub turns off the schedule of a public repository after 60 days without activity.
+  alive:
+    needs: deploy
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          if [ "$(date -u +%u)" != 1 ]; then exit 0; fi
+          date -u +%F > last-update.txt
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add last-update.txt
+          git diff --cached --quiet || { git commit -m 'Weekly sign of life'; git push; }
